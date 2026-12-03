@@ -169,8 +169,8 @@ async fn remove_if_moderated(
 /// graph, the details cache and every stream. The marker is what keeps the
 /// listing out when its own event arrives later or is replayed again (see
 /// [`ModeratedListing`]); the removal is idempotent and a listing that is not
-/// indexed yet is a no-op. A failure after the marker is written is retried
-/// as the tag event and finishes the removal.
+/// indexed yet is a no-op. Cache invalidation inside [`ModeratedListing::put`]
+/// is best-effort so a Redis blip never prevents `del` from running.
 pub async fn moderate(
     owner_id: PubkyId,
     listing_id: String,

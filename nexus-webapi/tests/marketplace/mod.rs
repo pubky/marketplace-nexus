@@ -6,9 +6,14 @@ mod reviews;
 use crate::utils::{get_request, invalid_get_request};
 use anyhow::Result;
 use axum::http::StatusCode;
-use nexus_common::db::{exec_single_row, queries, OperationOutcome};
+use nexus_common::db::{exec_single_row, get_redis_conn, queries, OperationOutcome};
 use nexus_common::models::marketplace::{
-    ListingDetails, ListingSaleFormat, ModeratedListing, ModeratedUser, ShopDetails,
+    acquire_both_leases_for_test, acquire_listing_lease_for_test, listing_moderation_cache_key,
+    listing_moderation_lease_key, populate_both_caches_if_leases_match_for_test,
+    populate_both_caches_with_bounds_for_test, populate_listing_cache_if_lease_matches,
+    populate_listing_cache_with_bounds_for_test, user_moderation_cache_key,
+    user_moderation_lease_key, ListingDetails, ListingModerationState, ListingSaleFormat,
+    ModeratedListing, ModeratedUser, ShopDetails, MODERATION_CACHE_TTL_SECS,
 };
 use nexus_common::models::traits::Collection;
 use nexus_common::models::user::UserDetails;
@@ -609,5 +614,1067 @@ async fn test_listing_moderation_state_follows_the_listing_and_seller_markers() 
         .is_some());
     assert!(ShopDetails::get_from_graph(&seller_id).await?.is_some());
 
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn test_listing_moderation_cache_serves_hits_and_invalidates_immediately() -> Result<()> {
+    use deadpool_redis::redis::AsyncCommands;
+
+    let (seller_id, _, listing_ids) = seed_marketplace().await?;
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_a = &listing_ids[0];
+    let listing_b = &listing_ids[1];
+    let route_a = format!("/v0/listing/{seller_id}/{listing_a}/moderation");
+    let route_b = format!("/v0/listing/{seller_id}/{listing_b}/moderation");
+
+    let listing_a_key = listing_moderation_cache_key(&seller_id, listing_a);
+    let listing_b_key = listing_moderation_cache_key(&seller_id, listing_b);
+    let user_key = user_moderation_cache_key(&seller_id);
+
+    // Cold read populates both the listing and seller cache keys with a bounded short TTL.
+    let body = get_request(&route_a).await?;
+    assert_eq!(body["moderated"], false);
+
+    let mut conn = get_redis_conn().await?;
+    let cached_listing: Option<String> = conn.get(&listing_a_key).await?;
+    let cached_user: Option<String> = conn.get(&user_key).await?;
+    let listing_ttl: i64 = conn.ttl(&listing_a_key).await?;
+    let user_ttl: i64 = conn.ttl(&user_key).await?;
+    assert_eq!(cached_listing.as_deref(), Some("0"));
+    assert_eq!(cached_user.as_deref(), Some("0"));
+    assert!(
+        listing_ttl > 0 && listing_ttl <= MODERATION_CACHE_TTL_SECS,
+        "unexpected listing TTL: {listing_ttl}"
+    );
+    assert!(
+        user_ttl > 0 && user_ttl <= MODERATION_CACHE_TTL_SECS,
+        "unexpected user TTL: {user_ttl}"
+    );
+
+    // Prove subsequent reads are served from Redis without querying Neo4j:
+    // insert a raw marker bypassing ModeratedListing::put and verify the
+    // cached Clear response is still served until invalidation runs.
+    let raw_tag_id = "raw-bypass-tag";
+    exec_single_row(queries::put::put_moderated_listing(
+        &seller_id,
+        listing_a,
+        &listing_uri_builder(seller_id.clone(), listing_a.clone()),
+        &moderator_id,
+        raw_tag_id,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    ))
+    .await?;
+    let body = get_request(&route_a).await?;
+    assert_eq!(
+        body["moderated"], false,
+        "warm cache hit must not re-query Neo4j"
+    );
+
+    // Writing through ModeratedListing::put invalidates immediately even while
+    // the short TTL is still active.
+    ModeratedListing::put(
+        &seller_id,
+        listing_a,
+        &listing_uri_builder(seller_id.clone(), listing_a.clone()),
+        &moderator_id,
+        "listing-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let body = get_request(&route_a).await?;
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], false);
+
+    // Warm listing_b as Clear, then moderate the seller: ModeratedUser::put
+    // must immediately invalidate seller state across every listing of the seller.
+    let body = get_request(&route_b).await?;
+    assert_eq!(body["moderated"], false);
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_b_key)
+            .await?
+            .as_deref(),
+        Some("0")
+    );
+
+    ModeratedUser::put(
+        &seller_id,
+        &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        "user-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let body = get_request(&route_b).await?;
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], false);
+    assert_eq!(body["seller_moderated"], true);
+
+    // Deleting the markers immediately invalidates cached true entries back to Clear.
+    ModeratedListing::delete(&moderator_id, raw_tag_id).await?;
+    ModeratedListing::delete(&moderator_id, "listing-tag").await?;
+    ModeratedUser::delete(&moderator_id, "user-tag").await?;
+    let body = get_request(&route_a).await?;
+    assert_eq!(body["moderated"], false);
+    let body = get_request(&route_b).await?;
+    assert_eq!(body["moderated"], false);
+
+    // Oversized path segments bypass Redis caching instead of creating large keys.
+    let huge_listing = "X".repeat(200);
+    let huge_key = listing_moderation_cache_key(&seller_id, &huge_listing);
+    let body = get_request(&format!(
+        "/v0/listing/{seller_id}/{huge_listing}/moderation"
+    ))
+    .await?;
+    assert_eq!(body["moderated"], false);
+    assert_eq!(conn.get::<_, Option<String>>(&huge_key).await?, None);
+
+    // (a) Non-empty lease token invalidation: a real lease seeded before
+    // ModeratedListing::put must be deleted by invalidation so a stale miss
+    // fill cannot write Clear back into Redis.
+    let racing_listing = &listing_ids[2];
+    let racing_key = listing_moderation_cache_key(&seller_id, racing_listing);
+    let racing_lease_key = listing_moderation_lease_key(&seller_id, racing_listing);
+    let _: () = conn.del(&[&racing_key, &racing_lease_key]).await?;
+    let lease_before_takedown = acquire_listing_lease_for_test(&seller_id, racing_listing).await?;
+    assert!(!lease_before_takedown.is_empty());
+    ModeratedListing::put(
+        &seller_id,
+        racing_listing,
+        &listing_uri_builder(seller_id.clone(), racing_listing.clone()),
+        &moderator_id,
+        "race-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert_eq!(
+        conn.get::<_, Option<String>>(&racing_lease_key).await?,
+        None,
+        "invalidation must delete the live lease token"
+    );
+    let wrote_stale = populate_listing_cache_if_lease_matches(
+        &seller_id,
+        racing_listing,
+        false,
+        &lease_before_takedown,
+    )
+    .await?;
+    assert!(
+        !wrote_stale,
+        "stale fill with pre-invalidation lease must be rejected"
+    );
+    assert_eq!(conn.get::<_, Option<String>>(&racing_key).await?, None);
+    let body = get_request(&format!(
+        "/v0/listing/{seller_id}/{racing_listing}/moderation"
+    ))
+    .await?;
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    ModeratedListing::delete(&moderator_id, "race-tag").await?;
+
+    // (b) Eviction/expiry and anti-ABA proof: deleting the lease key rejects
+    // both the prior token and an empty sentinel, and a newly acquired lease
+    // receives a distinct token that also rejects the prior token.
+    let _: () = conn.del(&[&racing_key, &racing_lease_key]).await?;
+    let lease_one = acquire_listing_lease_for_test(&seller_id, racing_listing).await?;
+    let _: () = conn.del(&racing_lease_key).await?;
+    assert!(
+        !populate_listing_cache_if_lease_matches(&seller_id, racing_listing, false, &lease_one)
+            .await?,
+        "evicted or expired lease must reject cache fill"
+    );
+    assert!(
+        !populate_listing_cache_if_lease_matches(&seller_id, racing_listing, false, "").await?,
+        "empty lease sentinel must never populate cache"
+    );
+    let lease_two = acquire_listing_lease_for_test(&seller_id, racing_listing).await?;
+    assert_ne!(
+        lease_one, lease_two,
+        "re-acquired lease after expiry or eviction must never reuse an old token"
+    );
+    assert!(
+        !populate_listing_cache_if_lease_matches(&seller_id, racing_listing, false, &lease_one)
+            .await?,
+        "old lease token must not match a newly acquired lease"
+    );
+    assert_eq!(conn.get::<_, Option<String>>(&racing_key).await?, None);
+
+    // (c) Partial-pair cache misses in both directions:
+    // 1. listing cold + seller warm: refills listing without re-querying seller.
+    let body = get_request(&route_a).await?;
+    assert_eq!(body["moderated"], false);
+    let _: () = conn.del(&listing_a_key).await?;
+    let raw_user_tag = "raw-partial-user-tag";
+    exec_single_row(queries::put::put_moderated_user(
+        &seller_id,
+        &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        raw_user_tag,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    ))
+    .await?;
+    let body = get_request(&route_a).await?;
+    assert_eq!(
+        body["seller_moderated"], false,
+        "warm seller cache entry must be reused on listing-only miss"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_a_key)
+            .await?
+            .as_deref(),
+        Some("0"),
+        "listing-only miss must repopulate listing cache"
+    );
+    ModeratedUser::delete(&moderator_id, raw_user_tag).await?;
+
+    // 2. listing warm + seller cold: refills seller without re-querying listing.
+    let body = get_request(&route_a).await?;
+    assert_eq!(body["moderated"], false);
+    let _: () = conn.del(&user_key).await?;
+    let raw_listing_tag = "raw-partial-listing-tag";
+    exec_single_row(queries::put::put_moderated_listing(
+        &seller_id,
+        listing_a,
+        &listing_uri_builder(seller_id.clone(), listing_a.clone()),
+        &moderator_id,
+        raw_listing_tag,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    ))
+    .await?;
+    let body = get_request(&route_a).await?;
+    assert_eq!(
+        body["listing_moderated"], false,
+        "warm listing cache entry must be reused on seller-only miss"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_key).await?.as_deref(),
+        Some("0"),
+        "seller-only miss must repopulate seller cache"
+    );
+    ModeratedListing::delete(&moderator_id, raw_listing_tag).await?;
+
+    // (d) Retargeting an existing (moderator_id, tag_id) marker invalidates
+    // both the prior target and the new target immediately.
+    let retarget_listing_tag = "retarget-listing-tag";
+    ModeratedListing::put(
+        &seller_id,
+        listing_a,
+        &listing_uri_builder(seller_id.clone(), listing_a.clone()),
+        &moderator_id,
+        retarget_listing_tag,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert_eq!(get_request(&route_a).await?["listing_moderated"], true);
+    assert_eq!(get_request(&route_b).await?["listing_moderated"], false);
+
+    ModeratedListing::put(
+        &seller_id,
+        listing_b,
+        &listing_uri_builder(seller_id.clone(), listing_b.clone()),
+        &moderator_id,
+        retarget_listing_tag,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert_eq!(
+        get_request(&route_a).await?["listing_moderated"],
+        false,
+        "retargeting listing marker must invalidate old listing cache"
+    );
+    assert_eq!(
+        get_request(&route_b).await?["listing_moderated"],
+        true,
+        "retargeting listing marker must invalidate new listing cache"
+    );
+    ModeratedListing::delete(&moderator_id, retarget_listing_tag).await?;
+
+    let (seller_other, _, other_listings) = seed_marketplace().await?;
+    let route_other = format!(
+        "/v0/listing/{seller_other}/{}/moderation",
+        other_listings[0]
+    );
+    let retarget_user_tag = "retarget-user-tag";
+    ModeratedUser::put(
+        &seller_id,
+        &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        retarget_user_tag,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert_eq!(get_request(&route_a).await?["seller_moderated"], true);
+    assert_eq!(get_request(&route_other).await?["seller_moderated"], false);
+
+    ModeratedUser::put(
+        &seller_other,
+        &format!("pubky://{seller_other}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        retarget_user_tag,
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert_eq!(
+        get_request(&route_a).await?["seller_moderated"],
+        false,
+        "retargeting seller marker must invalidate old seller cache"
+    );
+    assert_eq!(
+        get_request(&route_other).await?["seller_moderated"],
+        true,
+        "retargeting seller marker must invalidate new seller cache"
+    );
+    ModeratedUser::delete(&moderator_id, retarget_user_tag).await?;
+
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn test_listing_moderation_cache_enforces_redis_pttl_bounds() -> Result<()> {
+    use deadpool_redis::redis::AsyncCommands;
+    use std::time::Duration;
+
+    let (seller_id, _, listing_ids) = seed_marketplace().await?;
+    let listing_id = &listing_ids[0];
+    let cache_key = listing_moderation_cache_key(&seller_id, listing_id);
+    let lease_key = listing_moderation_lease_key(&seller_id, listing_id);
+    let cache_ttl_ms = MODERATION_CACHE_TTL_SECS * 1_000;
+    let mut conn = get_redis_conn().await?;
+
+    // 1. After acquiring a lease and waiting ~450 ms, committing the fill with
+    // full client_ttl_ms = 15_000 ms must still produce a Redis PTTL strictly
+    // reduced by the Redis-side lease elapsed time (and delete the lease).
+    let _: () = conn.del(&[&cache_key, &lease_key]).await?;
+    let lease = acquire_listing_lease_for_test(&seller_id, listing_id).await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let wrote = populate_listing_cache_with_bounds_for_test(
+        &seller_id,
+        listing_id,
+        false,
+        &lease,
+        2_000,
+        cache_ttl_ms as u64,
+    )
+    .await?;
+    assert!(wrote, "in-budget fill must commit");
+    let cache_pttl: i64 = conn.pttl(&cache_key).await?;
+    let lease_after: Option<String> = conn.get(&lease_key).await?;
+    assert_eq!(
+        lease_after, None,
+        "successful fill commit must delete the lease key atomically"
+    );
+    assert!(
+        cache_pttl > 0 && cache_pttl <= cache_ttl_ms - 400,
+        "Redis PTTL must deduct elapsed lease time from cache_ttl_ms (got {cache_pttl} ms)"
+    );
+
+    // 2. When elapsed time on Redis's own clock exceeds max_fill_ms (simulating
+    // a delayed in-flight command submitted before client timeout), Lua must
+    // reject the fill, delete the stale lease, and leave the cache key absent.
+    let _: () = conn.del(&[&cache_key, &lease_key]).await?;
+    let stale_lease = acquire_listing_lease_for_test(&seller_id, listing_id).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let wrote_over_budget = populate_listing_cache_with_bounds_for_test(
+        &seller_id,
+        listing_id,
+        false,
+        &stale_lease,
+        150,
+        cache_ttl_ms as u64,
+    )
+    .await?;
+    assert!(
+        !wrote_over_budget,
+        "over-budget fill must be rejected inside Redis via lease PTTL"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&lease_key).await?,
+        None,
+        "over-budget rejection must delete the stale lease"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&cache_key).await?,
+        None,
+        "over-budget rejection must leave the cache key absent"
+    );
+
+    // 3. Cold HTTP GET populates both listing and seller via the two-key commit
+    // script, deletes both leases atomically, and sets bounded PTTL on both.
+    let user_cache_key = user_moderation_cache_key(&seller_id);
+    let user_lease_key = user_moderation_lease_key(&seller_id);
+    let _: () = conn
+        .del(&[&cache_key, &lease_key, &user_cache_key, &user_lease_key])
+        .await?;
+    let route = format!("/v0/listing/{seller_id}/{listing_id}/moderation");
+    let body = get_request(&route).await?;
+    assert_eq!(body["moderated"], false);
+    let cold_listing_pttl: i64 = conn.pttl(&cache_key).await?;
+    let cold_user_pttl: i64 = conn.pttl(&user_cache_key).await?;
+    assert!(
+        cold_listing_pttl > 0 && cold_listing_pttl <= cache_ttl_ms,
+        "cold listing fill PTTL must be bounded by cache_ttl_ms (got {cold_listing_pttl} ms)"
+    );
+    assert!(
+        cold_user_pttl > 0 && cold_user_pttl <= cache_ttl_ms,
+        "cold seller fill PTTL must be bounded by cache_ttl_ms (got {cold_user_pttl} ms)"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&lease_key).await?,
+        None,
+        "two-key commit script must delete the listing lease atomically"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_lease_key).await?,
+        None,
+        "two-key commit script must delete the seller lease atomically"
+    );
+
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn test_listing_moderation_two_key_commit_guards_stale_leases() -> Result<()> {
+    use deadpool_redis::redis::AsyncCommands;
+    use std::time::Duration;
+
+    let (seller_id, _, listing_ids) = seed_marketplace().await?;
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_id = &listing_ids[0];
+    let route = format!("/v0/listing/{seller_id}/{listing_id}/moderation");
+    let listing_key = listing_moderation_cache_key(&seller_id, listing_id);
+    let listing_lease_key = listing_moderation_lease_key(&seller_id, listing_id);
+    let user_key = user_moderation_cache_key(&seller_id);
+    let user_lease_key = user_moderation_lease_key(&seller_id);
+    let mut conn = get_redis_conn().await?;
+
+    // 1. Listing takedown invalidates the listing lease while the seller lease
+    // stays valid (independent per-key guard): committing stale (false, false)
+    // must NOT write listing_key, so the route still reports listing_moderated.
+    let _: () = conn
+        .del(&[&listing_key, &listing_lease_key, &user_key, &user_lease_key])
+        .await?;
+    let (l_lease, u_lease) = acquire_both_leases_for_test(&seller_id, listing_id).await?;
+    assert!(!l_lease.is_empty() && !u_lease.is_empty());
+    ModeratedListing::put(
+        &seller_id,
+        listing_id,
+        &listing_uri_builder(seller_id.clone(), listing_id.clone()),
+        &moderator_id,
+        "two-key-listing-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    populate_both_caches_if_leases_match_for_test(
+        &seller_id,
+        listing_id,
+        (false, &l_lease),
+        (false, &u_lease),
+    )
+    .await?;
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_key).await?,
+        None,
+        "two-key commit must reject stale listing lease after ModeratedListing::put"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_key).await?.as_deref(),
+        Some("0"),
+        "untouched seller lease remains valid for independent per-key commit"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_lease_key).await?,
+        None,
+        "committed seller side must delete the seller lease atomically"
+    );
+    let body = get_request(&route).await?;
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], false);
+    ModeratedListing::delete(&moderator_id, "two-key-listing-tag").await?;
+
+    // 2. Symmetric seller takedown invalidates the seller lease while the
+    // listing lease stays valid: committing stale (false, false) must NOT write
+    // user_key, so the route still reports seller_moderated.
+    let _: () = conn
+        .del(&[&listing_key, &listing_lease_key, &user_key, &user_lease_key])
+        .await?;
+    let (l_lease, u_lease) = acquire_both_leases_for_test(&seller_id, listing_id).await?;
+    ModeratedUser::put(
+        &seller_id,
+        &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        "two-key-user-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    populate_both_caches_if_leases_match_for_test(
+        &seller_id,
+        listing_id,
+        (false, &l_lease),
+        (false, &u_lease),
+    )
+    .await?;
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_key).await?,
+        None,
+        "two-key commit must reject stale seller lease after ModeratedUser::put"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_key)
+            .await?
+            .as_deref(),
+        Some("0"),
+        "untouched listing lease remains valid for independent per-key commit"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_lease_key).await?,
+        None,
+        "committed listing side must delete the listing lease atomically"
+    );
+    let body = get_request(&route).await?;
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], false);
+    assert_eq!(body["seller_moderated"], true);
+    ModeratedUser::delete(&moderator_id, "two-key-user-tag").await?;
+
+    // 3. Dual invalidation: both listing and seller moderated before commit
+    // rejects BOTH sides so neither cache key is written.
+    let _: () = conn
+        .del(&[&listing_key, &listing_lease_key, &user_key, &user_lease_key])
+        .await?;
+    let (l_lease, u_lease) = acquire_both_leases_for_test(&seller_id, listing_id).await?;
+    ModeratedListing::put(
+        &seller_id,
+        listing_id,
+        &listing_uri_builder(seller_id.clone(), listing_id.clone()),
+        &moderator_id,
+        "two-key-both-listing-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    ModeratedUser::put(
+        &seller_id,
+        &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        "two-key-both-user-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    populate_both_caches_if_leases_match_for_test(
+        &seller_id,
+        listing_id,
+        (false, &l_lease),
+        (false, &u_lease),
+    )
+    .await?;
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_key).await?,
+        None,
+        "dual invalidation must leave listing_key absent"
+    );
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_key).await?,
+        None,
+        "dual invalidation must leave user_key absent"
+    );
+    let body = get_request(&route).await?;
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], true);
+    ModeratedListing::delete(&moderator_id, "two-key-both-listing-tag").await?;
+    ModeratedUser::delete(&moderator_id, "two-key-both-user-tag").await?;
+
+    // 4. Over-budget two-key commit rejects both sides and deletes both leases.
+    let _: () = conn
+        .del(&[&listing_key, &listing_lease_key, &user_key, &user_lease_key])
+        .await?;
+    let (l_lease, u_lease) = acquire_both_leases_for_test(&seller_id, listing_id).await?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    populate_both_caches_with_bounds_for_test(
+        &seller_id,
+        listing_id,
+        (false, &l_lease),
+        (false, &u_lease),
+        150,
+        (MODERATION_CACHE_TTL_SECS * 1_000) as u64,
+    )
+    .await?;
+    assert_eq!(conn.get::<_, Option<String>>(&listing_key).await?, None);
+    assert_eq!(conn.get::<_, Option<String>>(&user_key).await?, None);
+    assert_eq!(
+        conn.get::<_, Option<String>>(&listing_lease_key).await?,
+        None
+    );
+    assert_eq!(conn.get::<_, Option<String>>(&user_lease_key).await?, None);
+
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn test_listing_moderation_full_miss_all_four_combinations() -> Result<()> {
+    use deadpool_redis::redis::AsyncCommands;
+
+    let (seller_id, _, listing_ids) = seed_marketplace().await?;
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_id = &listing_ids[0];
+    let route = format!("/v0/listing/{seller_id}/{listing_id}/moderation");
+    let listing_key = listing_moderation_cache_key(&seller_id, listing_id);
+    let listing_lease_key = listing_moderation_lease_key(&seller_id, listing_id);
+    let user_key = user_moderation_cache_key(&seller_id);
+    let user_lease_key = user_moderation_lease_key(&seller_id);
+    let cache_ttl_ms = MODERATION_CACHE_TTL_SECS * 1_000;
+    let mut conn = get_redis_conn().await?;
+
+    let listing_tag = "full-miss-listing-tag";
+    let user_tag = "full-miss-user-tag";
+
+    for (expect_listing, expect_seller) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        if expect_listing {
+            ModeratedListing::put(
+                &seller_id,
+                listing_id,
+                &listing_uri_builder(seller_id.clone(), listing_id.clone()),
+                &moderator_id,
+                listing_tag,
+                "moderated",
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?;
+        } else {
+            ModeratedListing::delete(&moderator_id, listing_tag).await?;
+        }
+        if expect_seller {
+            ModeratedUser::put(
+                &seller_id,
+                &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+                &moderator_id,
+                user_tag,
+                "moderated",
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?;
+        } else {
+            ModeratedUser::delete(&moderator_id, user_tag).await?;
+        }
+
+        // Direct consolidated Cypher query check (`queries::get::listing_moderation_state`).
+        let direct = ListingModerationState::get_from_graph(&seller_id, listing_id).await?;
+        assert_eq!(
+            direct,
+            ListingModerationState::new(expect_listing, expect_seller),
+            "get_from_graph mismatch for ({expect_listing}, {expect_seller})"
+        );
+
+        // Delete BOTH cache keys and BOTH leases before the HTTP request so the
+        // route takes the true full-miss `(None, None)` branch through
+        // `queries::get::listing_moderation_state`.
+        let _: () = conn
+            .del(&[&listing_key, &listing_lease_key, &user_key, &user_lease_key])
+            .await?;
+        let body = get_request(&route).await?;
+        assert_eq!(
+            body["moderated"],
+            expect_listing || expect_seller,
+            "full-miss route moderated mismatch for ({expect_listing}, {expect_seller})"
+        );
+        assert_eq!(
+            body["listing_moderated"], expect_listing,
+            "full-miss route listing_moderated mismatch for ({expect_listing}, {expect_seller})"
+        );
+        assert_eq!(
+            body["seller_moderated"], expect_seller,
+            "full-miss route seller_moderated mismatch for ({expect_listing}, {expect_seller})"
+        );
+
+        let expected_l_val = if expect_listing { "1" } else { "0" };
+        let expected_u_val = if expect_seller { "1" } else { "0" };
+        assert_eq!(
+            conn.get::<_, Option<String>>(&listing_key)
+                .await?
+                .as_deref(),
+            Some(expected_l_val)
+        );
+        assert_eq!(
+            conn.get::<_, Option<String>>(&user_key).await?.as_deref(),
+            Some(expected_u_val)
+        );
+        let l_pttl: i64 = conn.pttl(&listing_key).await?;
+        let u_pttl: i64 = conn.pttl(&user_key).await?;
+        assert!(l_pttl > 0 && l_pttl <= cache_ttl_ms);
+        assert!(u_pttl > 0 && u_pttl <= cache_ttl_ms);
+        assert_eq!(
+            conn.get::<_, Option<String>>(&listing_lease_key).await?,
+            None
+        );
+        assert_eq!(conn.get::<_, Option<String>>(&user_lease_key).await?, None);
+    }
+
+    ModeratedListing::delete(&moderator_id, listing_tag).await?;
+    ModeratedUser::delete(&moderator_id, user_tag).await?;
+    Ok(())
+}
+
+struct ProxyFaultRule {
+    cmd_verb: Option<String>,
+    key_substr: String,
+}
+
+/// Minimal RESP2 TCP proxy in front of `127.0.0.1:6379` for testing Redis
+/// failure fallbacks on the HTTP moderation route in an isolated nextest
+/// process.
+struct WebApiFaultyRedisProxy {
+    port: u16,
+    rule: std::sync::Arc<std::sync::Mutex<Option<ProxyFaultRule>>>,
+    intercepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl WebApiFaultyRedisProxy {
+    async fn start() -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let rule = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let intercepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rule_ref = std::sync::Arc::clone(&rule);
+        let intercepted_ref = std::sync::Arc::clone(&intercepted);
+
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let rule_ref = std::sync::Arc::clone(&rule_ref);
+                let intercepted_ref = std::sync::Arc::clone(&intercepted_ref);
+                tokio::spawn(async move {
+                    let _ = Self::handle_conn(client, rule_ref, intercepted_ref).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            port,
+            rule,
+            intercepted,
+            _task: task,
+        })
+    }
+
+    fn set_rule(&self, cmd_prefix: Option<&str>, key_substr: Option<&str>) {
+        let next = key_substr.map(|k| ProxyFaultRule {
+            cmd_verb: cmd_prefix.map(str::to_ascii_uppercase),
+            key_substr: k.to_string(),
+        });
+        *self.rule.lock().expect("proxy mutex") = next;
+    }
+
+    async fn handle_conn(
+        client: tokio::net::TcpStream,
+        rule: std::sync::Arc<std::sync::Mutex<Option<ProxyFaultRule>>>,
+        intercepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let upstream = tokio::net::TcpStream::connect("127.0.0.1:6379").await?;
+        let (client_rx, mut client_tx) = client.into_split();
+        let (upstream_rx, mut upstream_tx) = upstream.into_split();
+        let mut client_reader = BufReader::new(client_rx);
+        let mut upstream_reader = BufReader::new(upstream_rx);
+
+        loop {
+            let mut cmd_buf = Vec::new();
+            if !read_webapi_resp_value(&mut client_reader, &mut cmd_buf).await? {
+                break;
+            }
+            let should_fail = {
+                let guard = rule.lock().expect("proxy mutex");
+                guard.as_ref().is_some_and(|rule| {
+                    let key_hit = cmd_buf
+                        .windows(rule.key_substr.len())
+                        .any(|w| w == rule.key_substr.as_bytes());
+                    if !key_hit {
+                        return false;
+                    }
+                    match &rule.cmd_verb {
+                        None => true,
+                        Some(verb) => {
+                            let upper = String::from_utf8_lossy(&cmd_buf).to_ascii_uppercase();
+                            upper.contains(&format!("\r\n{verb}\r\n"))
+                                || (verb == "EVAL" && upper.contains("\r\nEVALSHA\r\n"))
+                        }
+                    }
+                })
+            };
+            if should_fail {
+                intercepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                client_tx
+                    .write_all(b"-ERR simulated redis failure\r\n")
+                    .await?;
+                client_tx.flush().await?;
+                continue;
+            }
+            upstream_tx.write_all(&cmd_buf).await?;
+            upstream_tx.flush().await?;
+
+            let mut reply_buf = Vec::new();
+            if !read_webapi_resp_value(&mut upstream_reader, &mut reply_buf).await? {
+                break;
+            }
+            client_tx.write_all(&reply_buf).await?;
+            client_tx.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+fn read_webapi_resp_value<'a>(
+    reader: &'a mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    out: &'a mut Vec<u8>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<bool>> + Send + 'a>> {
+    Box::pin(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let mut line = Vec::new();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        out.extend_from_slice(&line);
+        let trimmed = std::str::from_utf8(&line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            .trim_end_matches(&['\r', '\n'][..]);
+        let Some(prefix) = trimmed.as_bytes().first().copied() else {
+            return Ok(false);
+        };
+        match prefix {
+            b'+' | b'-' | b':' => Ok(true),
+            b'$' => {
+                let len: isize = trimmed[1..]
+                    .parse()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                if len >= 0 {
+                    let mut payload = vec![0u8; (len as usize) + 2];
+                    reader.read_exact(&mut payload).await?;
+                    out.extend_from_slice(&payload);
+                }
+                Ok(true)
+            }
+            b'*' => {
+                let count: isize = trimmed[1..]
+                    .parse()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                for _ in 0..count.max(0) {
+                    if !read_webapi_resp_value(reader, out).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected RESP prefix byte {prefix}"),
+            )),
+        }
+    })
+}
+
+async fn oneshot_moderation_get(
+    router: &axum::Router,
+    seller_id: &str,
+    listing_id: &str,
+) -> Result<(StatusCode, serde_json::Value)> {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let uri = format!("/v0/listing/{seller_id}/{listing_id}/moderation");
+    let response = router
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+        .await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok((status, body))
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn test_listing_moderation_route_falls_back_to_neo4j_when_redis_mget_or_lease_fails(
+) -> Result<()> {
+    use deadpool_redis::redis::AsyncCommands;
+    use nexus_common::db::{
+        ConnectionUrl, Neo4JConfig, Neo4jConnector, RedisConnector, REDIS_CONNECTOR,
+    };
+    use nexus_webapi::routes::AppState;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    assert!(
+        REDIS_CONNECTOR.get().is_none(),
+        "run nexus-webapi tests via cargo nextest so REDIS_CONNECTOR binds to the fault proxy"
+    );
+    let proxy = WebApiFaultyRedisProxy::start().await?;
+    let redis_url = ConnectionUrl::from(format!("redis://127.0.0.1:{}", proxy.port));
+    RedisConnector::init(&redis_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("RedisConnector::init failed: {e}"))?;
+    Neo4jConnector::init(&Neo4JConfig::default())
+        .await
+        .map_err(|e| anyhow::anyhow!("Neo4jConnector::init failed: {e}"))?;
+
+    let router = nexus_webapi::routes::v0::marketplace::routes().with_state(AppState {
+        files_path: Arc::new(PathBuf::from(".")),
+    });
+
+    let seller_id = Keypair::random().public_key().to_z32();
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let mod_listing = "M0AAAAAAAAAAA";
+    let clear_listing = "C0AAAAAAAAAAA";
+    let mod_listing_key = listing_moderation_cache_key(&seller_id, mod_listing);
+    let mod_listing_lease_key = listing_moderation_lease_key(&seller_id, mod_listing);
+    let clear_listing_key = listing_moderation_cache_key(&seller_id, clear_listing);
+    let user_key = user_moderation_cache_key(&seller_id);
+    let user_lease_key = user_moderation_lease_key(&seller_id);
+
+    ModeratedListing::put(
+        &seller_id,
+        mod_listing,
+        &listing_uri_builder(seller_id.clone(), mod_listing.to_string()),
+        &moderator_id,
+        "fallback-listing-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+
+    // 1. MGET failure: route falls back directly to Neo4j and returns HTTP 200.
+    proxy.set_rule(Some("MGET"), Some(&mod_listing_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    let (status, body) = oneshot_moderation_get(&router, &seller_id, mod_listing).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], false);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have failed MGET on moderated listing"
+    );
+
+    proxy.set_rule(Some("MGET"), Some(&clear_listing_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    let (status, body) = oneshot_moderation_get(&router, &seller_id, clear_listing).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["moderated"], false);
+    assert_eq!(body["listing_moderated"], false);
+    assert_eq!(body["seller_moderated"], false);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have failed MGET on clear listing"
+    );
+    proxy.set_rule(None, None);
+
+    let mut conn = get_redis_conn().await?;
+
+    // 2. Full-miss lease script failure (MGET succeeds with miss, EVAL/EVALSHA
+    // for lease acquisition fails): route answers HTTP 200 from Neo4j and skips
+    // cache population.
+    let _: () = conn
+        .del(&[
+            &mod_listing_key,
+            &mod_listing_lease_key,
+            &user_key,
+            &user_lease_key,
+        ])
+        .await?;
+    proxy.set_rule(Some("EVAL"), Some(&mod_listing_lease_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    let (status, body) = oneshot_moderation_get(&router, &seller_id, mod_listing).await?;
+    proxy.set_rule(None, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], false);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have failed the full-miss lease script"
+    );
+    assert_eq!(conn.get::<_, Option<String>>(&mod_listing_key).await?, None);
+    assert_eq!(conn.get::<_, Option<String>>(&user_key).await?, None);
+
+    // 3. Single-side miss lease failure (seller warm, listing cold + listing
+    // lease script fails): route answers HTTP 200 from Neo4j and skips listing fill.
+    let (status, _) = oneshot_moderation_get(&router, &seller_id, clear_listing).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        conn.get::<_, Option<String>>(&user_key).await?.as_deref(),
+        Some("0")
+    );
+    let _: () = conn
+        .del(&[&mod_listing_key, &mod_listing_lease_key])
+        .await?;
+    proxy.set_rule(Some("EVAL"), Some(&mod_listing_lease_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    let (status, body) = oneshot_moderation_get(&router, &seller_id, mod_listing).await?;
+    proxy.set_rule(None, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], false);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have failed the listing-only miss lease script"
+    );
+    assert_eq!(conn.get::<_, Option<String>>(&mod_listing_key).await?, None);
+
+    // 4. Symmetric single-side miss lease failure (listing warm, seller cold +
+    // seller lease script fails): route answers HTTP 200 from Neo4j.
+    let (status, _) = oneshot_moderation_get(&router, &seller_id, mod_listing).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        conn.get::<_, Option<String>>(&mod_listing_key)
+            .await?
+            .as_deref(),
+        Some("1")
+    );
+    ModeratedUser::put(
+        &seller_id,
+        &format!("pubky://{seller_id}/pub/pubky.app/profile.json"),
+        &moderator_id,
+        "fallback-user-tag",
+        "moderated",
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    let _: () = conn.del(&[&user_key, &user_lease_key]).await?;
+    proxy.set_rule(Some("EVAL"), Some(&user_lease_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    let (status, body) = oneshot_moderation_get(&router, &seller_id, mod_listing).await?;
+    proxy.set_rule(None, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["moderated"], true);
+    assert_eq!(body["listing_moderated"], true);
+    assert_eq!(body["seller_moderated"], true);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have failed the seller-only miss lease script"
+    );
+    assert_eq!(conn.get::<_, Option<String>>(&user_key).await?, None);
+
+    ModeratedListing::delete(&moderator_id, "fallback-listing-tag").await?;
+    ModeratedUser::delete(&moderator_id, "fallback-user-tag").await?;
     Ok(())
 }

@@ -470,3 +470,222 @@ async fn a_user_tag_that_is_not_the_moderators_hides_nothing() -> Result<()> {
     test.del(&seller.kp, &listings[0].1).await?;
     Ok(())
 }
+
+#[tokio_shared_rt::test(shared)]
+async fn user_moderate_cleans_up_profile_shop_listings_and_reviews_when_cache_invalidation_fails(
+) -> Result<()> {
+    use super::moderation::init_stack_with_faulty_redis;
+    use super::utils::{
+        attestor_pubky, sign_attestation, test_attestation_claims, test_attestor_key, test_review,
+    };
+    use nexus_common::models::marketplace::{
+        user_moderation_cache_key, ReviewDetails, ReviewModerationState,
+    };
+    use nexus_common::models::user::USER_DELETED_SENTINEL;
+    use pubky_app_specs::traits::TimestampId;
+    use std::sync::atomic::Ordering;
+
+    let proxy = init_stack_with_faulty_redis().await?;
+
+    let seller_id = Keypair::random().public_key().to_z32();
+    let other_seller_id = Keypair::random().public_key().to_z32();
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let seller_pubky = pubky_id(&seller_id);
+    let other_seller_pubky = pubky_id(&other_seller_id);
+    let moderator_pubky = pubky_id(&moderator_id);
+
+    handlers::user::sync_put(
+        seller_profile("Watcher:ModUserRedisBlip:Seller"),
+        seller_pubky.clone(),
+    )
+    .await?;
+    handlers::user::sync_put(
+        seller_profile("Watcher:ModUserRedisBlip:Other"),
+        other_seller_pubky.clone(),
+    )
+    .await?;
+
+    let seller_shop = ShopDetails::from_homeserver(test_shop(&seller_id), &seller_pubky);
+    seller_shop.put_to_graph().await?;
+    seller_shop.put_to_index().await?;
+
+    let listing = test_listing(
+        &seller_id,
+        "Seller listing hidden despite Redis blip",
+        "electronics",
+        PubkyAppListingCondition::New,
+        7_500,
+    );
+    let listing_id = listing.create_id();
+    let listing_details = ListingDetails::from_homeserver(listing, &seller_pubky, &listing_id);
+    listing_details.put_to_graph().await?;
+    listing_details.put_to_index(false).await?;
+
+    let other_listing = test_listing(
+        &other_seller_id,
+        "Reviewed counterparty listing",
+        "electronics",
+        PubkyAppListingCondition::Good,
+        3_000,
+    );
+    let other_listing_id = other_listing.create_id();
+    let other_listing_details =
+        ListingDetails::from_homeserver(other_listing, &other_seller_pubky, &other_listing_id);
+    other_listing_details.put_to_graph().await?;
+    other_listing_details.put_to_index(false).await?;
+
+    // Seed a review written by `seller_id` so we verify `refresh_reviewer_moderation` runs.
+    let attestor = test_attestor_key();
+    let claims = test_attestation_claims(
+        &attestor_pubky(&attestor),
+        &seller_id,
+        &other_seller_id,
+        &other_seller_id,
+        &other_listing_id,
+        'r',
+    );
+    let mut review = test_review(
+        &seller_id,
+        &other_seller_id,
+        &other_seller_id,
+        &other_listing_id,
+        5,
+        "Review text that must be hidden when seller is moderated",
+        &sign_attestation(&claims, &attestor),
+    );
+    review.order_ref = Some(claims.order_ref);
+    let review_id = review.create_id();
+    review.review_id = review_id.clone();
+    handlers::review::sync_put(review, seller_pubky.clone(), review_id.clone()).await?;
+
+    assert_shop_listed(&seller_id).await;
+    assert_listed(&seller_id, &listing_id).await;
+    assert!(ReviewDetails::get_from_index(&seller_id, &review_id)
+        .await?
+        .expect("indexed review")
+        .moderation
+        .is_none());
+
+    // Warm the seller moderation cache before takedown.
+    let initial = ListingModerationState::get(&seller_id, &listing_id).await?;
+    assert!(!initial.moderated);
+
+    // Inject a real Redis error ONLY on the seller moderation invalidation key.
+    let user_cache_key = user_moderation_cache_key(&seller_id);
+    proxy.fail_on_key_substring(Some(user_cache_key));
+
+    let tag_id = "redis-blip-user-tag";
+    handlers::user::moderate(
+        seller_pubky.clone(),
+        &user_uri_builder(seller_id.clone()),
+        &moderator_pubky,
+        tag_id,
+        MODERATED_LABEL,
+    )
+    .await?;
+
+    proxy.fail_on_key_substring(None);
+
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) >= 1,
+        "proxy must have intercepted and failed the seller cache invalidation command"
+    );
+    assert!(
+        ModeratedUser::is_moderated(&seller_id).await?,
+        "Neo4j ModeratedUser marker must remain committed"
+    );
+    // Downstream cleanup in `user::moderate` must all have executed:
+    // 1. review moderation refreshed
+    let updated_review = ReviewDetails::get_from_index(&seller_id, &review_id)
+        .await?
+        .expect("review remains indexed with text hidden");
+    assert_eq!(
+        updated_review.moderation.as_ref().map(|m| m.state),
+        Some(ReviewModerationState::TextHidden),
+        "refresh_reviewer_moderation must run even after cache invalidation fails"
+    );
+    // 2. shop and listings removed from graph, details cache, and streams
+    assert_shop_hidden(&seller_id).await;
+    assert_hidden(&seller_id, &listing_id).await;
+    assert!(seller_stream_ids(&seller_id).await.is_empty());
+    // 3. user profile removed or tombstoned as [DELETED]
+    let hidden_profile = UserDetails::get_by_id(&seller_id)
+        .await?
+        .is_none_or(|details| details.name == USER_DELETED_SENTINEL);
+    assert!(
+        hidden_profile,
+        "user::del must hide the seller profile even after cache invalidation fails"
+    );
+
+    // Also verify retargeting `ModeratedUser::put` returns Ok(()) when Redis
+    // fails on both the new and previous sellers.
+    proxy.fail_on_key_substring(Some("Marketplace:Moderation:User:".to_string()));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    ModeratedUser::put(
+        &other_seller_id,
+        &user_uri_builder(other_seller_id.clone()),
+        &moderator_id,
+        tag_id,
+        MODERATED_LABEL,
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    proxy.fail_on_key_substring(None);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) >= before + 2,
+        "retargeting user put must attempt best-effort invalidation of both new and old sellers"
+    );
+    assert!(ModeratedUser::is_moderated(&other_seller_id).await?);
+
+    // Cleanup markers and counterparty records.
+    ModeratedUser::delete(&moderator_pubky, tag_id).await?;
+    handlers::listing::del(other_seller_pubky.clone(), other_listing_id).await?;
+    let _ = handlers::user::del(other_seller_pubky).await;
+    let _ = handlers::user::del(seller_pubky).await;
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn moderated_user_delete_succeeds_when_cache_invalidation_fails() -> Result<()> {
+    use super::moderation::init_stack_with_faulty_redis;
+    use nexus_common::models::marketplace::user_moderation_cache_key;
+    use std::sync::atomic::Ordering;
+
+    let proxy = init_stack_with_faulty_redis().await?;
+    let seller_id = Keypair::random().public_key().to_z32();
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_id = "D1AAAAAAAAAAA";
+    let tag_id = "redis-blip-delete-user-tag";
+
+    ModeratedUser::put(
+        &seller_id,
+        &user_uri_builder(seller_id.clone()),
+        &moderator_id,
+        tag_id,
+        MODERATED_LABEL,
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert!(ModeratedUser::is_moderated(&seller_id).await?);
+
+    // Warm the moderated seller flag in Redis before releasing.
+    let before_release = ListingModerationState::get(&seller_id, listing_id).await?;
+    assert!(before_release.seller_moderated);
+
+    // Inject a real Redis error during `ModeratedUser::delete` invalidation.
+    let cache_key = user_moderation_cache_key(&seller_id);
+    proxy.fail_on_key_substring(Some(cache_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    ModeratedUser::delete(&moderator_id, tag_id).await?;
+    proxy.fail_on_key_substring(None);
+
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have intercepted and failed seller delete cache invalidation"
+    );
+    assert!(
+        !ModeratedUser::is_moderated(&seller_id).await?,
+        "Neo4j ModeratedUser marker must be removed despite Redis invalidation failure"
+    );
+    Ok(())
+}

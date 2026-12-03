@@ -665,3 +665,305 @@ async fn a_moderated_listing_stays_out_when_the_whole_index_is_rebuilt_in_any_ev
     test.del(&seller_kp, &kept_path).await?;
     Ok(())
 }
+
+/// Minimal RESP2 TCP proxy in front of `127.0.0.1:6379` that injects a real
+/// `-ERR` reply whenever an incoming command targets a configured key
+/// substring while forwarding all other commands transparently.
+pub(super) struct FaultyRedisProxy {
+    pub(super) port: u16,
+    fail_key_substr: Arc<std::sync::Mutex<Option<String>>>,
+    pub(super) intercepted: Arc<std::sync::atomic::AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl FaultyRedisProxy {
+    pub(super) async fn start() -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let fail_key_substr: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let intercepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_ref = Arc::clone(&fail_key_substr);
+        let intercepted_ref = Arc::clone(&intercepted);
+
+        let task = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let fail_ref = Arc::clone(&fail_ref);
+                let intercepted_ref = Arc::clone(&intercepted_ref);
+                tokio::spawn(async move {
+                    let _ = Self::handle_conn(client, fail_ref, intercepted_ref).await;
+                });
+            }
+        });
+
+        Ok(Self {
+            port,
+            fail_key_substr,
+            intercepted,
+            _task: task,
+        })
+    }
+
+    pub(super) fn fail_on_key_substring(&self, needle: Option<String>) {
+        *self.fail_key_substr.lock().expect("proxy mutex") = needle;
+    }
+
+    async fn handle_conn(
+        client: tokio::net::TcpStream,
+        fail_key_substr: Arc<std::sync::Mutex<Option<String>>>,
+        intercepted: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let upstream = tokio::net::TcpStream::connect("127.0.0.1:6379").await?;
+        let (client_rx, mut client_tx) = client.into_split();
+        let (upstream_rx, mut upstream_tx) = upstream.into_split();
+        let mut client_reader = BufReader::new(client_rx);
+        let mut upstream_reader = BufReader::new(upstream_rx);
+
+        loop {
+            let mut cmd_buf = Vec::new();
+            if !read_resp_value(&mut client_reader, &mut cmd_buf).await? {
+                break;
+            }
+            let should_fail = {
+                let guard = fail_key_substr.lock().expect("proxy mutex");
+                guard.as_deref().is_some_and(|needle| {
+                    cmd_buf
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes())
+                })
+            };
+            if should_fail {
+                intercepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                client_tx
+                    .write_all(b"-ERR simulated redis invalidation blip\r\n")
+                    .await?;
+                client_tx.flush().await?;
+                continue;
+            }
+            upstream_tx.write_all(&cmd_buf).await?;
+            upstream_tx.flush().await?;
+
+            let mut reply_buf = Vec::new();
+            if !read_resp_value(&mut upstream_reader, &mut reply_buf).await? {
+                break;
+            }
+            client_tx.write_all(&reply_buf).await?;
+            client_tx.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+fn read_resp_value<'a>(
+    reader: &'a mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+    out: &'a mut Vec<u8>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<bool>> + Send + 'a>> {
+    Box::pin(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        let mut line = Vec::new();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        out.extend_from_slice(&line);
+        let trimmed = std::str::from_utf8(&line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            .trim_end_matches(&['\r', '\n'][..]);
+        let Some(prefix) = trimmed.as_bytes().first().copied() else {
+            return Ok(false);
+        };
+        match prefix {
+            b'+' | b'-' | b':' => Ok(true),
+            b'$' => {
+                let len: isize = trimmed[1..]
+                    .parse()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                if len >= 0 {
+                    let mut payload = vec![0u8; (len as usize) + 2];
+                    reader.read_exact(&mut payload).await?;
+                    out.extend_from_slice(&payload);
+                }
+                Ok(true)
+            }
+            b'*' => {
+                let count: isize = trimmed[1..]
+                    .parse()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                for _ in 0..count.max(0) {
+                    if !read_resp_value(reader, out).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected RESP prefix byte {prefix}"),
+            )),
+        }
+    })
+}
+
+pub(super) async fn init_stack_with_faulty_redis() -> Result<FaultyRedisProxy> {
+    use nexus_common::db::{
+        ConnectionUrl, Neo4JConfig, Neo4jConnector, RedisConnector, REDIS_CONNECTOR,
+    };
+
+    assert!(
+        REDIS_CONNECTOR.get().is_none(),
+        "run nexus-watcher tests via cargo nextest so REDIS_CONNECTOR binds to the fault proxy"
+    );
+    let proxy = FaultyRedisProxy::start().await?;
+    let redis_url = ConnectionUrl::from(format!("redis://127.0.0.1:{}", proxy.port));
+    RedisConnector::init(&redis_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("RedisConnector::init failed: {e}"))?;
+    Neo4jConnector::init(&Neo4JConfig::default())
+        .await
+        .map_err(|e| anyhow::anyhow!("Neo4jConnector::init failed: {e}"))?;
+    Ok(proxy)
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn listing_moderate_deletes_listing_even_when_cache_invalidation_fails() -> Result<()> {
+    use nexus_common::models::marketplace::{listing_moderation_cache_key, ListingModerationState};
+    use std::sync::atomic::Ordering;
+
+    let proxy = init_stack_with_faulty_redis().await?;
+
+    let seller_kp = Keypair::random();
+    let seller_id = seller_kp.public_key().to_z32();
+    let seller_pubky = PubkyId::try_from(seller_id.as_str()).map_err(anyhow::Error::msg)?;
+    let moderator_pubky = PubkyId::try_from(Keypair::random().public_key().to_z32().as_str())
+        .map_err(anyhow::Error::msg)?;
+
+    nexus_watcher::events::handlers::user::sync_put(
+        seller_profile("Watcher:ModRedisBlip:Seller"),
+        seller_pubky.clone(),
+    )
+    .await?;
+
+    let listing_a = test_listing(
+        &seller_id,
+        "Listing surviving Redis blip",
+        "electronics",
+        PubkyAppListingCondition::New,
+        5_000,
+    );
+    let listing_a_id = listing_a.create_id();
+    let listing_a_details =
+        ListingDetails::from_homeserver(listing_a, &seller_pubky, &listing_a_id);
+    listing_a_details.put_to_graph().await?;
+    listing_a_details.put_to_index(false).await?;
+    assert_listed(&seller_id, &listing_a_id).await;
+
+    // Warm the listing moderation cache before the takedown.
+    let initial = ListingModerationState::get(&seller_id, &listing_a_id).await?;
+    assert!(!initial.moderated);
+
+    // Inject a real Redis error ONLY on the listing moderation invalidation key.
+    let listing_cache_key = listing_moderation_cache_key(&seller_id, &listing_a_id);
+    proxy.fail_on_key_substring(Some(listing_cache_key.clone()));
+
+    let tag_id = "redis-blip-listing-tag";
+    nexus_watcher::events::handlers::listing::moderate(
+        seller_pubky.clone(),
+        listing_a_id.clone(),
+        &moderator_pubky,
+        tag_id,
+        MODERATED_LABEL,
+    )
+    .await?;
+
+    proxy.fail_on_key_substring(None);
+
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) >= 1,
+        "proxy must have intercepted and failed the cache invalidation command"
+    );
+    assert!(
+        ModeratedListing::is_moderated(&seller_id, &listing_a_id).await?,
+        "Neo4j moderation marker must remain committed"
+    );
+    // Downstream `listing::del` must have completed despite the invalidation error.
+    assert_hidden(&seller_id, &listing_a_id).await;
+    assert!(
+        seller_stream_ids(&seller_id).await.is_empty(),
+        "listing must be removed from seller stream timelines"
+    );
+
+    // Also verify retargeting `ModeratedListing::put` returns Ok(()) when Redis
+    // fails on both the new and previous targets.
+    let listing_b_id = "B0AAAAAAAAAAA".to_string();
+    proxy.fail_on_key_substring(Some("Marketplace:Moderation:Listing:".to_string()));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    ModeratedListing::put(
+        &seller_id,
+        &listing_b_id,
+        &listing_uri_builder(seller_id.clone(), listing_b_id.clone()),
+        &moderator_pubky,
+        tag_id,
+        MODERATED_LABEL,
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    proxy.fail_on_key_substring(None);
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) >= before + 2,
+        "retargeting put must attempt best-effort invalidation of both new and old targets"
+    );
+    assert!(ModeratedListing::is_moderated(&seller_id, &listing_b_id).await?);
+
+    // Cleanup markers and user.
+    ModeratedListing::delete(&moderator_pubky, tag_id).await?;
+    nexus_watcher::events::handlers::user::del(seller_pubky).await?;
+    Ok(())
+}
+
+#[tokio_shared_rt::test(shared)]
+async fn moderated_listing_delete_succeeds_when_cache_invalidation_fails() -> Result<()> {
+    use nexus_common::models::marketplace::{listing_moderation_cache_key, ListingModerationState};
+    use std::sync::atomic::Ordering;
+
+    let proxy = init_stack_with_faulty_redis().await?;
+    let seller_id = Keypair::random().public_key().to_z32();
+    let moderator_id = Keypair::random().public_key().to_z32();
+    let listing_id = "D0AAAAAAAAAAA";
+    let tag_id = "redis-blip-delete-listing-tag";
+
+    ModeratedListing::put(
+        &seller_id,
+        listing_id,
+        &listing_uri_builder(seller_id.clone(), listing_id.to_string()),
+        &moderator_id,
+        tag_id,
+        MODERATED_LABEL,
+        Utc::now().timestamp_millis(),
+    )
+    .await?;
+    assert!(ModeratedListing::is_moderated(&seller_id, listing_id).await?);
+
+    // Warm the moderated flag in Redis before releasing.
+    let before_release = ListingModerationState::get(&seller_id, listing_id).await?;
+    assert!(before_release.listing_moderated);
+
+    // Inject a real Redis error during `ModeratedListing::delete` invalidation.
+    let cache_key = listing_moderation_cache_key(&seller_id, listing_id);
+    proxy.fail_on_key_substring(Some(cache_key));
+    let before = proxy.intercepted.load(Ordering::SeqCst);
+    ModeratedListing::delete(&moderator_id, tag_id).await?;
+    proxy.fail_on_key_substring(None);
+
+    assert!(
+        proxy.intercepted.load(Ordering::SeqCst) > before,
+        "proxy must have intercepted and failed listing delete cache invalidation"
+    );
+    assert!(
+        !ModeratedListing::is_moderated(&seller_id, listing_id).await?,
+        "Neo4j ModeratedListing marker must be removed despite Redis invalidation failure"
+    );
+    Ok(())
+}
