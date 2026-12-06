@@ -45,7 +45,7 @@ jobs:
           # Cache workspace crates (members), as they are time-consuming to re-build on each PR
           cache-workspace-crates: true
 
-      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-nextest
 
