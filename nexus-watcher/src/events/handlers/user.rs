@@ -123,8 +123,9 @@ pub async fn del(user_id: PubkyId) -> Result<(), EventProcessorError> {
 /// refuse sales (see [`ModeratedUser`]). Then the user's reviews are marked,
 /// every listing and the shop are removed from the graph, the details cache
 /// and every stream, and the user profile is removed as a moderated profile
-/// always was. Every step is idempotent, so a failure after the marker is
-/// written is finished by the retried tag event.
+/// always was. Every step is idempotent on replay, and cache invalidation
+/// inside [`ModeratedUser::put`] is best-effort so a Redis blip never prevents
+/// the downstream cleanup from running.
 pub async fn moderate(
     user_id: PubkyId,
     uri: &str,
