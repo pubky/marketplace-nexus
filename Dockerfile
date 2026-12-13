@@ -45,7 +45,7 @@ RUN strip target/release/nexusd
 # ========================
 # Runtime Stage
 # ========================
-FROM alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 ARG TARGETARCH
 
