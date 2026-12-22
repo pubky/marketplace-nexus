@@ -43,12 +43,8 @@ pub async fn post_view_handler(
     Query(query): Query<PostViewQuery>,
 ) -> Result<Json<PostViewDetailed>> {
     debug!(
-        "GET {POST_ROUTE} author_id:{}, post_id:{}, viewer_id:{}, limit_tags:{:?}, limit_taggers:{:?}",
-        author_id,
-        post_id,
-        query.viewer_id.as_deref().unwrap_or(""),
-        query.limit_tags,
-        query.limit_taggers
+        "GET {POST_ROUTE} author_id:{}, post_id:{}, limit_tags:{:?}, limit_taggers:{:?}",
+        author_id, post_id, query.limit_tags, query.limit_taggers
     );
     // Avoid by default WoT tags in a Post. We could add as `depth` argument for that specific use case
     match PostViewDetailed::get_by_id(

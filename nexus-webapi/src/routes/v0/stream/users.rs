@@ -60,10 +60,7 @@ Ensure that you provide the necessary parameters based on the selected `source`.
 pub async fn stream_users_handler(
     Query(query): Query<UserStreamQuery>,
 ) -> Result<Json<UserStream>> {
-    debug!(
-        "GET {STREAM_USERS_ROUTE} viewer_id: {:?} source: {:?}",
-        query.viewer_id, query.source
-    );
+    debug!("GET {STREAM_USERS_ROUTE} source: {:?}", query.source);
 
     let (input, viewer_id, depth) = build_user_stream_input(query)?;
 
@@ -107,10 +104,7 @@ Ensure that you provide the necessary parameters based on the selected `source`.
 pub async fn stream_user_ids_handler(
     Query(query): Query<UserStreamQuery>,
 ) -> Result<Json<UserIdStream>> {
-    debug!(
-        "GET {STREAM_USER_IDS_ROUTE} viewer_id: {:?} source: {:?}",
-        query.viewer_id, query.source
-    );
+    debug!("GET {STREAM_USER_IDS_ROUTE} source: {:?}", query.source);
 
     let (input, _, _) = build_user_stream_input(query)?;
 

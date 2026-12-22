@@ -76,8 +76,8 @@ pub async fn post_taggers_handler(
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<TaggersInfoResponse>> {
     debug!(
-        "GET {POST_TAGGERS_ROUTE} author_id:{}, post_id: {}, label: {}, viewer_id:{:?}, skip:{:?}, limit:{:?}",
-        author_id, post_id, label, taggers_query.tags_query.viewer_id, taggers_query.pagination.skip, taggers_query.pagination.limit
+        "GET {POST_TAGGERS_ROUTE} author_id:{}, post_id: {}, label: {}, skip:{:?}, limit:{:?}",
+        author_id, post_id, label, taggers_query.pagination.skip, taggers_query.pagination.limit
     );
     let taggers = TagPost::get_tagger_by_id(
         &author_id,

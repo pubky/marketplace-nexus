@@ -82,13 +82,8 @@ pub async fn listing_taggers_handler(
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<TaggersInfoResponse>> {
     debug!(
-        "GET {LISTING_TAGGERS_ROUTE} seller_id:{}, listing_id:{}, label:{}, viewer_id:{:?}, skip:{:?}, limit:{:?}",
-        seller_id,
-        listing_id,
-        label,
-        taggers_query.tags_query.viewer_id,
-        taggers_query.pagination.skip,
-        taggers_query.pagination.limit
+        "GET {LISTING_TAGGERS_ROUTE} seller_id:{}, listing_id:{}, label:{}, skip:{:?}, limit:{:?}",
+        seller_id, listing_id, label, taggers_query.pagination.skip, taggers_query.pagination.limit
     );
     let taggers = TagListing::get_tagger_by_id(
         &seller_id,
@@ -166,12 +161,8 @@ pub async fn shop_taggers_handler(
     Query(taggers_query): Query<TaggersQuery>,
 ) -> Result<Json<TaggersInfoResponse>> {
     debug!(
-        "GET {SHOP_TAGGERS_ROUTE} seller_id:{}, label:{}, viewer_id:{:?}, skip:{:?}, limit:{:?}",
-        seller_id,
-        label,
-        taggers_query.tags_query.viewer_id,
-        taggers_query.pagination.skip,
-        taggers_query.pagination.limit
+        "GET {SHOP_TAGGERS_ROUTE} seller_id:{}, label:{}, skip:{:?}, limit:{:?}",
+        seller_id, label, taggers_query.pagination.skip, taggers_query.pagination.limit
     );
     let taggers = TagShop::get_tagger_by_id(
         &seller_id,

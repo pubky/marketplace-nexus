@@ -24,7 +24,7 @@ use utoipa::OpenApi;
 pub async fn user_relationship_handler(
     Path((user_id, viewer_id)): Path<(String, String)>,
 ) -> Result<Json<Relationship>> {
-    debug!("GET {RELATIONSHIP_ROUTE} user_id:{user_id}, viewer_id:{viewer_id}");
+    debug!("GET {RELATIONSHIP_ROUTE} user_id:{user_id}");
 
     match Relationship::get_by_id(&user_id, Some(&viewer_id)).await? {
         Some(relationship) => Ok(Json(relationship)),
