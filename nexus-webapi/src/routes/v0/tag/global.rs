@@ -53,7 +53,10 @@ pub async fn tag_taggers_handler(
     Path(label): Path<String>,
     Query(query): Query<TagTaggersQuery>,
 ) -> Result<Json<TaggersType>> {
-    debug!("GET {TAG_TAGGERS_ROUTE} label:{label}, query: {query:?}");
+    debug!(
+        "GET {TAG_TAGGERS_ROUTE} label:{label}, reach:{:?}, timeframe:{:?}, pagination:{:?}",
+        query.reach, query.timeframe, query.pagination
+    );
 
     // Check if user_id and reach are provided together
     if query.user_id.is_some() ^ query.reach.is_some() {
@@ -100,7 +103,10 @@ pub async fn tag_taggers_handler(
     )
 )]
 pub async fn hot_tags_handler(Query(query): Query<HotTagsQuery>) -> Result<Json<HotTags>> {
-    debug!("GET {TAGS_HOT_ROUTE}, query: {:?}", query);
+    debug!(
+        "GET {TAGS_HOT_ROUTE} reach:{:?}, taggers_limit:{:?}, timeframe:{:?}, pagination:{:?}",
+        query.reach, query.taggers_limit, query.timeframe, query.pagination
+    );
 
     // Check if user_id and reach are provided together
     if query.user_id.is_some() ^ query.reach.is_some() {

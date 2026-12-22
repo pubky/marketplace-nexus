@@ -10,22 +10,23 @@ use opentelemetry::{
     Context, KeyValue,
 };
 
+/// Matched route template, or `unmatched`. Never the raw path or query, which
+/// carry the ids of the requester and of whom they look at.
+fn http_route(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_string()
+}
+
 // middleware for tracing
 pub async fn tracing_middleware(request: Request, next: Next) -> Response {
     let tracer = global::tracer("nexus.service");
-    let route = request.uri().path().to_string();
-    let route_pattern = request.extensions().get::<MatchedPath>();
-    let span_name = match route_pattern {
-        Some(pattern) => pattern.as_str().to_string(),
-        _ => route.clone(),
-    };
-    let mut span = tracer.start(span_name);
+    let route = http_route(&request);
+    let mut span = tracer.start(route.clone());
     span.set_attribute(KeyValue::new("http.method", request.method().to_string()));
     span.set_attribute(KeyValue::new("http.route", route));
-    span.set_attribute(KeyValue::new(
-        "http.query",
-        request.uri().query().unwrap_or("").to_string(),
-    ));
 
     let cx = Context::new().with_span(span);
 
@@ -46,4 +47,36 @@ pub async fn tracing_middleware(request: Request, next: Next) -> Response {
     span.end();
 
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http_route;
+    use axum::body::{to_bytes, Body};
+    use axum::extract::Request;
+    use axum::middleware::{from_fn, Next};
+    use axum::{routing::get, Router};
+    use tower::ServiceExt;
+
+    /// The route recorded for a request to `uri`, on a router with one route.
+    async fn recorded_route(uri: &str) -> String {
+        let app = Router::new()
+            .route("/user/{user_id}/relationship/{viewer_id}", get(|| async {}))
+            .layer(from_fn(|request: Request, _: Next| async move {
+                http_route(&request)
+            }));
+        let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn recorded_route_never_carries_ids() {
+        assert_eq!(
+            recorded_route("/user/alice/relationship/bob?viewer_id=bob").await,
+            "/user/{user_id}/relationship/{viewer_id}"
+        );
+        assert_eq!(recorded_route("/nope/bob?viewer_id=bob").await, "unmatched");
+    }
 }

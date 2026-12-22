@@ -219,9 +219,7 @@ impl Homeserver {
         let pubky = PubkyConnector::get().map_err(ModelError::from_generic)?;
 
         if UserDetails::get_by_id(referenced_user_id).await?.is_some() {
-            tracing::debug!(
-                "Skipping homeserver ingestion: author {referenced_user_id} already known"
-            );
+            tracing::debug!("Skipping homeserver ingestion: author already known");
             return Ok(());
         }
 
@@ -229,7 +227,7 @@ impl Homeserver {
             .parse::<PublicKey>()
             .map_err(ModelError::from_generic)?;
         let Some(ref_post_author_hs) = pubky.get_homeserver_of(&ref_post_author_pk).await else {
-            tracing::warn!("Skipping homeserver ingestion: author {ref_post_author_pk} has no published homeserver");
+            tracing::warn!("Skipping homeserver ingestion: author has no published homeserver");
             return Ok(());
         };
 

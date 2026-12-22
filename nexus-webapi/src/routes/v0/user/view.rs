@@ -35,8 +35,8 @@ pub async fn user_view_handler(
     Query(query): Query<ProfileQuery>,
 ) -> Result<Json<UserView>> {
     debug!(
-        "GET {USER_ROUTE} user_id:{}, viewer_id:{:?}, depth: {:?}",
-        user_id, query.viewer_id, query.depth
+        "GET {USER_ROUTE} user_id:{}, depth: {:?}",
+        user_id, query.depth
     );
 
     match UserView::get_by_id(&user_id, query.viewer_id.as_deref(), query.depth).await? {

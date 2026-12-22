@@ -35,8 +35,8 @@ pub async fn user_tags_handler(
     Query(query): Query<TagsQuery>,
 ) -> Result<Json<Vec<TagDetails>>> {
     debug!(
-        "GET {USER_TAGS_ROUTE} user_id:{}, skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, viewer_id:{:?}, depth:{:?}",
-        user_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.viewer_id, query.depth
+        "GET {USER_TAGS_ROUTE} user_id:{}, skip_tags:{:?}, limit_tags:{:?}, limit_taggers:{:?}, depth:{:?}",
+        user_id, query.skip_tags, query.limit_tags, query.limit_taggers, query.depth
     );
 
     match TagUser::get_by_id(
@@ -89,8 +89,8 @@ pub async fn user_taggers_handler(
     }): Query<TaggersQuery>,
 ) -> Result<Json<TaggersInfoResponse>> {
     debug!(
-        "GET {USER_TAGGERS_ROUTE} user_id:{}, label: {}, skip:{:?}, limit:{:?}, viewer_id:{:?}, depth:{:?}",
-        user_id, label, pagination.skip, pagination.limit, tags_query.viewer_id, tags_query.depth
+        "GET {USER_TAGGERS_ROUTE} user_id:{}, label: {}, skip:{:?}, limit:{:?}, depth:{:?}",
+        user_id, label, pagination.skip, pagination.limit, tags_query.depth
     );
 
     let taggers = TagUser::get_tagger_by_id(

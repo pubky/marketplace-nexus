@@ -32,12 +32,7 @@ pub async fn post_bookmark_handler(
     Path((author_id, post_id)): Path<(String, String)>,
     Query(query): Query<PostQuery>,
 ) -> Result<Json<Bookmark>> {
-    debug!(
-        "GET {POST_BOOKMARK_ROUTE} author_id:{}, post_id:{}, viewer_id:{}",
-        author_id,
-        post_id,
-        query.viewer_id.clone().unwrap_or_default()
-    );
+    debug!("GET {POST_BOOKMARK_ROUTE} author_id:{author_id}, post_id:{post_id}");
 
     match Bookmark::get_by_id(&author_id, &post_id, query.viewer_id.as_deref()).await? {
         Some(post) => Ok(Json(post)),

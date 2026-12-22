@@ -28,7 +28,7 @@ pub async fn list_notifications_handler(
     Path(user_id): axum::extract::Path<String>,
     Query(pagination): Query<Pagination>,
 ) -> Result<Json<Vec<Notification>>> {
-    debug!("GET {NOTIFICATION_ROUTE} for user_id: {}", user_id);
+    debug!("GET {NOTIFICATION_ROUTE}");
 
     Ok(Json(Notification::get_by_id(&user_id, pagination).await?))
 }
